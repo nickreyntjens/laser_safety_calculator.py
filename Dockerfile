@@ -93,6 +93,12 @@ RUN mkdir -p /wrappers
 RUN cat > /wrappers/run_and_die.sh << 'DIEEOF'
 #!/bin/bash
 # Usage: run_and_die.sh <service_name> <command> [args...]
+# Runs the command; on any exit (crash or clean) sends SIGTERM to PID 1
+# so the container stops immediately. No silent failures.
+#
+# Note: kill -9 1 is intentionally omitted — the Linux kernel silently
+# drops SIGKILL sent to PID 1 within the same PID namespace, even with
+# --privileged. SIGTERM is sufficient because bash (PID 1) has a trap.
 SERVICE_NAME="$1"
 shift
 "$@"
@@ -100,8 +106,6 @@ EXIT_CODE=$?
 MSG="[$(date -Iseconds)] CRITICAL: Service '${SERVICE_NAME}' exited with code ${EXIT_CODE}. Killing container."
 echo "$MSG" | tee -a /var/log/fatal_crash.log
 kill -SIGTERM 1
-sleep 5
-kill -9 1
 DIEEOF
 RUN chmod +x /wrappers/run_and_die.sh
 
@@ -224,9 +228,10 @@ const CONTEXT = [
 function runClaude(prompt, cwd) {
   return new Promise((resolve, reject) => {
     const fullPrompt = CONTEXT + '\n\n---\n\n' + prompt;
-    const proc = spawn('claude', ['-p', fullPrompt], {
+    // Run claude as non-root (required for --dangerously-skip-permissions)
+    const proc = spawn('gosu', ['appuser', 'claude', '--dangerously-skip-permissions', '-p', fullPrompt], {
       cwd:   cwd || '/app',
-      env:   { ...process.env, ANTHROPIC_API_KEY },
+      env:   { ...process.env, ANTHROPIC_API_KEY, HOME: '/home/appuser' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -334,6 +339,9 @@ else
     git clone "$APP_REPO" /app
 fi
 
+# ── Give appuser ownership of /app so claude can write files there ────────────
+chown -R appuser:appuser /app
+
 # ── Install app npm dependencies ──────────────────────────────────────────────
 if [ -f /app/package.json ]; then
     log "App: running npm install..."
@@ -376,47 +384,51 @@ log "App: entry point is /app/$APP_ENTRY"
 log "nginx: testing configuration..."
 nginx -t
 
-# ── Start all services via pm2 (one line per service, no autorestart) ─────────
-log "pm2: starting all services..."
+# ── Start all services (one line per service, bash background + run_and_die) ──
+# We use plain bash background jobs instead of pm2 so that:
+#   1. There is no pm2 daemon that can silently restart processes.
+#   2. kill -SIGTERM 1 reliably reaches bash (PID 1) and the trap below fires.
+# pm2 is still installed in the image and can be used manually inside the
+# container, but it is NOT the process supervisor here.
+#
+# Helper: start a service and prefix its output with [name] in docker logs.
+run_service() {
+    local name="$1"; shift
+    /wrappers/run_and_die.sh "$name" "$@" 2>&1 | while IFS= read -r line; do
+        printf '[%s] %s\n' "$name" "$line"
+    done &
+}
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name postgresql --no-autorestart \
-    -- postgresql gosu postgres \
-       /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data
+log "Starting all services..."
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name minio --no-autorestart \
-    -- minio /usr/local/bin/minio server /data/minio \
-       --address :9000 --console-address :9001
+run_service postgresql gosu postgres \
+    /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name dockerd --no-autorestart \
-    -- dockerd /usr/bin/dockerd \
-       --host unix:///var/run/docker.sock --log-level warn
+run_service minio \
+    /usr/local/bin/minio server /data/minio --address :9000 --console-address :9001
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name nginx --no-autorestart \
-    -- nginx /usr/sbin/nginx -g 'daemon off;'
+run_service dockerd \
+    /usr/bin/dockerd --host unix:///var/run/docker.sock --log-level warn
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name app --no-autorestart \
-    -- app /usr/local/bin/nodemon --watch /app /app/"$APP_ENTRY"
+run_service nginx \
+    /usr/sbin/nginx -g 'daemon off;'
 
-pm2 start /wrappers/run_and_die.sh --interpreter bash \
-    --name claude-server --no-autorestart \
-    -- claude-server /usr/bin/node /opt/claude-server/server.js
+run_service app \
+    /usr/bin/nodemon --watch /app /app/"$APP_ENTRY"
 
-sleep 2
-log "All services started."
-pm2 list
+run_service claude-server \
+    /usr/bin/node /opt/claude-server/server.js
 
-log "Container is ready."
+log "All services started. Container is ready."
 log "Run 'docker port <container> 80' on the host to find the HTTP port."
 
-# ── Stream all pm2 logs to stdout and keep container alive ────────────────────
-# pm2 logs becomes PID 1; if any service crashes, run_and_die.sh kills this process
-# and the container exits — making the failure immediately visible.
-exec pm2 logs --raw --timestamp
+# ── SIGTERM trap: any service crash sends SIGTERM here; we exit immediately ────
+# Docker then sends SIGKILL to all remaining processes in the container.
+# We do NOT call pm2/stop/kill here to avoid recursive signal loops.
+trap 'log "SIGTERM received — container exiting."; exit 1' SIGTERM INT
+
+# Wait for all background jobs. The trap makes this interruptible by SIGTERM.
+wait
 STARTEOF
 RUN chmod +x /start.sh
 
@@ -425,7 +437,8 @@ RUN chmod +x /start.sh
 # =============================================================================
 RUN mkdir -p /app /var/log/supervisor \
     && touch /var/log/fatal_crash.log \
-    && chown -R postgres:postgres /var/lib/postgresql
+    && chown -R postgres:postgres /var/lib/postgresql \
+    && useradd -m -u 1001 -s /bin/bash appuser
 
 # =============================================================================
 # 13. Environment variable defaults (overridable at docker run time)
