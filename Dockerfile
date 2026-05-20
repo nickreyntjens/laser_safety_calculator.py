@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 #
-# Megatainer — single Dockerfile defines the entire system (no companion files)
+# Fully encapsulated container -- a.k.a batteries included
 #
 # Build: docker build -t megatainer .
 #
 # Dev run (port 80 maps to a random host port):
 #   docker run --privileged --name megatainer -p 80 \
-#     -e APP_REPO=https://github.com/your-org/app.git \
+#     -e APP_REPO=git@github.com:nickreyntjens/test.git \
 #     -e ANTHROPIC_API_KEY=sk-ant-... \
 #     megatainer
 #   docker port megatainer 80   # find the assigned host port
@@ -143,6 +143,26 @@ http {
             proxy_send_timeout 600s;
         }
 
+        # Together AI agent server (strip /togetherai/ prefix before proxying)
+        location /togetherai {
+            proxy_pass         http://127.0.0.1:8081/togetherai;
+            proxy_http_version 1.1;
+            proxy_set_header   Host              $host;
+            proxy_set_header   X-Real-IP         $remote_addr;
+            proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+        }
+
+        location /togetherai-ui {
+            proxy_pass         http://127.0.0.1:8081/togetherai-ui;
+            proxy_http_version 1.1;
+            proxy_set_header   Host              $host;
+            proxy_set_header   X-Real-IP         $remote_addr;
+            proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+            proxy_read_timeout 120s;
+        }
+
         # Node.js application
         location / {
             proxy_pass         http://127.0.0.1:3000;
@@ -190,7 +210,7 @@ if (!ANTHROPIC_API_KEY) {
 
 // Container context prepended to every prompt so Claude knows the environment
 const CONTEXT = [
-  'You are operating inside the Megatainer — a self-contained Docker development environment.',
+  'You are operating inside a fully encapsulated container (a.k.a batteries included) — a self-contained Docker development environment.',
   '',
   '## Important paths',
   '- /app                       — Node.js application (git repo, watched by nodemon)',
@@ -273,7 +293,172 @@ SERVEREOF
 RUN npm install --prefix /opt/claude-server
 
 # =============================================================================
-# 11. start.sh — container entrypoint
+# 11. Together AI agent server — standalone Express server on port 8081
+#     Separate from the main app so nodemon reloads don't kill in-flight requests.
+# =============================================================================
+RUN mkdir -p /opt/togetherai-server
+
+RUN cat > /opt/togetherai-server/server.js << 'TSEOF'
+// Standalone Together AI agent server — port 8081
+const express = require('/app/node_modules/express');
+const { execSync } = require('child_process');
+const OpenAI = require('/app/node_modules/openai');
+
+const PORT = parseInt(process.env.TOGETHERAI_PORT || '8081', 10);
+
+const togetherClient = new OpenAI({
+  baseURL: 'https://api.together.xyz/v1',
+  apiKey: process.env.TOGETHER_AI_API_KEY || 'placeholder',
+});
+
+const togetherTools = [
+  {
+    type: 'function',
+    function: {
+      name: 'execute_bash',
+      description: 'Run a bash command on the container and return stdout+stderr. Use this for every action. When the task is complete, run: echo "TASK_COMPLETE: your summary here"',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string' } },
+        required: ['command']
+      }
+    }
+  }
+];
+
+const TOGETHER_CONTEXT = 'You are an autonomous bash agent running inside a Docker container. Use execute_bash for every action.\n\nCRITICAL RULES:\n- NEVER run "node /app/index.js" or "node /app/server.js" directly - the app is ALREADY running on port 3000. Starting it again will crash it with EADDRINUSE.\n- NEVER create background processes or new servers.\n- To verify syntax: node --check /app/index.js\n- To test a route: sleep 3 && curl -s http://localhost:3000/route (sleep first, nodemon needs time to reload)\n- To insert code into index.js: write a Python or Node one-liner that inserts before the app.listen line\n- When the task is fully done and verified, signal completion with: echo "TASK_COMPLETE: your summary"\n\nEnvironment:\n- Express app ALREADY running on localhost:3000, file is /app/index.js\n- nodemon auto-reloads when index.js changes (takes 2-3 seconds)\n- PostgreSQL at localhost:5432 (postgres/postgres), MinIO at localhost:9000 (minioadmin/minioadmin)\n- Git: git -C /app add -A && git -C /app commit -m "msg"';
+
+const app = express();
+app.use(express.json({ limit: '10mb' }));
+
+app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+
+app.post('/togetherai', async (req, res) => {
+  const { prompt, cwd: reqCwd } = req.body || {};
+  if (!prompt) return res.status(400).json({ error: 'prompt is required' });
+  const resolvedCwd = reqCwd || '/app';
+  const messages = [
+    { role: 'system', content: TOGETHER_CONTEXT },
+    { role: 'user', content: prompt }
+  ];
+  let iterations = 0;
+  const maxIterations = 20;
+  try {
+    while (iterations < maxIterations) {
+      iterations++;
+      const completion = await togetherClient.chat.completions.create({
+        model: 'deepseek-ai/DeepSeek-V4-Pro',
+        messages,
+        tools: togetherTools,
+        tool_choice: { type: 'function', function: { name: 'execute_bash' } },
+      });
+      const choice = completion.choices[0];
+      const msg = choice.message;
+      messages.push(msg);
+      if (msg.tool_calls && msg.tool_calls.length > 0) {
+        for (const tc of msg.tool_calls) {
+          let cmdResult;
+          try {
+            const { command } = JSON.parse(tc.function.arguments);
+            console.log('[togetherai] execute_bash:', command);
+            cmdResult = execSync(command, { cwd: resolvedCwd, timeout: 30000, encoding: 'utf8' });
+          } catch (e) {
+            cmdResult = (e.stdout || '') + (e.stderr || '') + e.message;
+          }
+          const resultStr = String(cmdResult);
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: resultStr });
+          const match = resultStr.match(/^TASK_COMPLETE:\s*(.+)/m);
+          if (match && iterations >= 3) {
+            console.log('[togetherai] task complete after', iterations, 'iterations');
+            return res.json({ output: match[1], iterations });
+          }
+        }
+      } else {
+        return res.json({ output: msg.content || '(no response)', iterations });
+      }
+    }
+    return res.json({ output: 'Max iterations reached', iterations });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/togetherai-ui', (_req, res) => {
+  res.type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Together AI Agent</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: #1e1e2e; color: #e4e4e7; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 15px; line-height: 1.5; }
+  .layout { min-height: 100%; display: flex; flex-direction: column; padding: 24px; max-width: 1100px; margin: 0 auto; }
+  header { padding: 16px 0 24px; border-bottom: 1px solid #313244; margin-bottom: 24px; }
+  header h1 { margin: 0; font-size: 28px; font-weight: 600; color: #cdd6f4; }
+  label { display: block; font-weight: 600; margin-bottom: 8px; color: #cdd6f4; }
+  textarea { width: 100%; min-height: 220px; padding: 12px; background: #181825; color: #e4e4e7; border: 1px solid #313244; border-radius: 6px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 14px; resize: vertical; }
+  textarea:focus { outline: none; border-color: #a6e3a1; }
+  .controls { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  button { background: #a6e3a1; color: #11111b; border: none; padding: 10px 20px; font-size: 15px; font-weight: 600; border-radius: 6px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #94e2d5; }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
+  .spinner { display: none; width: 18px; height: 18px; border: 3px solid #313244; border-top-color: #a6e3a1; border-radius: 50%; animation: spin 0.8s linear infinite; }
+  .spinner.active { display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .output { margin-top: 24px; }
+  pre { background: #181825; border: 1px solid #313244; border-radius: 6px; padding: 16px; min-height: 120px; margin: 0; white-space: pre-wrap; word-wrap: break-word; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 14px; color: #cdd6f4; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <header>
+    <h1>Together AI Agent</h1>
+    <p style="margin: 8px 0 0; color: #6c7086;">DeepSeek-V4-Pro via Together AI</p>
+  </header>
+  <label for="instruction">Instruction</label>
+  <textarea id="instruction" placeholder="Type your instruction for the Together AI agent..."></textarea>
+  <div class="controls">
+    <button id="submit">Submit</button>
+    <div id="spinner" class="spinner"></div>
+  </div>
+  <div class="output">
+    <label>Response</label>
+    <pre id="output"></pre>
+  </div>
+</div>
+<script>
+  const button = document.getElementById("submit");
+  const spinner = document.getElementById("spinner");
+  const output = document.getElementById("output");
+  const instruction = document.getElementById("instruction");
+  button.addEventListener("click", async () => {
+    const text = instruction.value.trim();
+    if (!text) return;
+    button.disabled = true;
+    spinner.classList.add("active");
+    output.textContent = "";
+    try {
+      const res = await fetch("/togetherai", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text }) });
+      const contentType = res.headers.get("content-type") || "";
+      const body = contentType.includes("application/json") ? JSON.stringify(await res.json(), null, 2) : await res.text();
+      output.textContent = body;
+    } catch (err) {
+      output.textContent = "Error: " + (err && err.message ? err.message : String(err));
+    } finally {
+      button.disabled = false;
+      spinner.classList.remove("active");
+    }
+  });
+</script>
+</body>
+</html>`);
+});
+
+app.listen(PORT, () => console.log('Together AI server listening on port ' + PORT));
+TSEOF
+
+# =============================================================================
+# 12. start.sh — container entrypoint
 #     Bootstraps PostgreSQL, clones the app repo, detects entry point,
 #     starts all services via pm2 (no autorestart), then streams logs.
 # =============================================================================
@@ -291,6 +476,7 @@ log() { echo "[start.sh $(date +%T)] $*"; }
 export APP_PORT="${APP_PORT:-3000}"
 export PORT="${APP_PORT}"          # standard Node.js PORT convention
 export CLAUDE_PORT="${CLAUDE_PORT:-8080}"
+export TOGETHERAI_PORT="${TOGETHERAI_PORT:-8081}"
 export MINIO_ROOT_USER="${MINIO_ROOT_USER:-minioadmin}"
 export MINIO_ROOT_PASSWORD="${MINIO_ROOT_PASSWORD:-minioadmin}"
 export DATABASE_URL="${DATABASE_URL:-postgresql://postgres:postgres@localhost:5432/postgres}"
@@ -301,8 +487,15 @@ export S3_BUCKET="${S3_BUCKET:-default}"
 export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 export PATH="/usr/local/bin:$PATH"
 
+# ── PostgreSQL: mount data directory as tmpfs (RAM) ──────────────────────────
+log "PostgreSQL: mounting data directory as tmpfs..."
+mkdir -p /var/lib/postgresql/data
+mount -t tmpfs -o size=512m tmpfs /var/lib/postgresql/data
+chown postgres:postgres /var/lib/postgresql/data
+chmod 700 /var/lib/postgresql/data
+
 # ── PostgreSQL: initialise data directory on first boot ───────────────────────
-log "PostgreSQL: checking data directory..."
+log "PostgreSQL: initialising data directory in RAM..."
 if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
     log "PostgreSQL: running initdb..."
     gosu postgres /usr/lib/postgresql/16/bin/initdb \
@@ -373,7 +566,7 @@ const http = require('http');
 const PORT = process.env.PORT || process.env.APP_PORT || 3000;
 http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Megatainer placeholder\nSend prompts to /claude/run to build the real app\n');
+    res.end('Fully encapsulated container -- batteries included\nSend prompts to /claude/run to build the real app\n');
 }).listen(PORT, () => console.log('Placeholder listening on port ' + PORT));
 PLACEHOLDER_APP
 fi
@@ -399,16 +592,25 @@ run_service() {
     done &
 }
 
+export NODE_COMPILE_CACHE=/root/.node_cache
+
 log "Starting all services..."
 
 run_service postgresql gosu postgres \
-    /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data
+    /usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/data \
+        -c fsync=off \
+        -c synchronous_commit=off \
+        -c full_page_writes=off
 
 run_service minio \
     /usr/local/bin/minio server /data/minio --address :9000 --console-address :9001
 
 run_service dockerd \
-    /usr/bin/dockerd --host unix:///var/run/docker.sock --log-level warn
+    /usr/bin/dockerd --host unix:///var/run/docker.sock --log-level warn \
+        --storage-driver="${DOCKER_STORAGE_DRIVER:-vfs}"
+# Give every process access to the Docker socket once the daemon is up
+until [ -S /var/run/docker.sock ]; do sleep 0.2; done
+chmod 666 /var/run/docker.sock
 
 run_service nginx \
     /usr/sbin/nginx -g 'daemon off;'
@@ -418,6 +620,9 @@ run_service app \
 
 run_service claude-server \
     /usr/bin/node /opt/claude-server/server.js
+
+run_service togetherai-server \
+    /usr/bin/node /opt/togetherai-server/server.js
 
 log "All services started. Container is ready."
 log "Run 'docker port <container> 80' on the host to find the HTTP port."
@@ -438,7 +643,9 @@ RUN chmod +x /start.sh
 RUN mkdir -p /app /var/log/supervisor \
     && touch /var/log/fatal_crash.log \
     && chown -R postgres:postgres /var/lib/postgresql \
-    && useradd -m -u 1001 -s /bin/bash appuser
+    && useradd -m -u 1001 -s /bin/bash appuser \
+    && usermod -aG docker appuser \
+    && usermod -aG docker root
 
 # =============================================================================
 # 13. Environment variable defaults (overridable at docker run time)
@@ -452,7 +659,9 @@ ENV APP_PORT=3000 \
     S3_ACCESS_KEY=minioadmin \
     S3_SECRET_KEY=minioadmin \
     S3_BUCKET=default \
-    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium \
+    TOGETHER_AI_API_KEY= \
+    DOCKER_STORAGE_DRIVER=vfs
 
 # =============================================================================
 # 14. Expose HTTP and HTTPS — all other ports are internal
