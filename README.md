@@ -14,7 +14,9 @@ The calculator uses several input parameters, adjustable via interactive sliders
 - **Laser Power:** The laser output power in Watts.
 - **Exposure Time:** The duration for which the laser is on (in seconds, minimum 0.001 s).
 
-For worst-case analysis, the eye is simulated as an infinitely small aperture (set to 1×10⁻¹⁰ m) to capture the highest concentration of the Gaussian beam distribution.
+For worst-case analysis the hazard is evaluated at the **peak on-axis radiant exposure** of the Gaussian beam, `F(x) = 2·P·t / (π·w(x)²)` — the highest fluence any point on the beam axis can receive.
+
+> **Correctness note:** earlier versions approximated this peak with an infinitesimal 1×10⁻¹⁰ m "eye" aperture and a 1 cm grid search starting at `x = zR`. That approach is numerically unstable — the term `1 − exp(−2r²/w²)` loses all precision to floating-point cancellation for a large beam and underflows to zero (falsely "safe") — and the `x = zR` start can skip crossings nearer the waist. At the default settings it reported a safe distance of ~4.38 m instead of the correct ~5.04 m, i.e. it **under**-reported the hazard zone. The safe distance is now solved analytically (see below), which is exact and robust.
 
 ## Calculation Steps
 
@@ -63,7 +65,9 @@ The safety calculator performs the following computations. The formulas are embe
 
 6. **Nominal Safety Distance**
 
-   The safe distance *x* behind the focal point is determined by iterating until the energy density falls below 10,000 J/m². The Nominal Safety Distance is then calculated as: Nominal Safety Distance = f + x
+   The safe distance *x* behind the focal point is found by solving *F(x) = MPE* (10,000 J/m²) directly. With *w(x)² = w₀²(1 + (x/z_R)²)* this gives a closed form:
+
+   *x = z_R · √(F₀ / MPE − 1)*, where *F₀ = 2·P·t / (π·w₀²)* is the peak fluence at the waist (and *x = 0* when the beam is already eye-safe there). The Nominal Safety Distance is then: Nominal Safety Distance = f + x
 
 ## How to Run and Dependencies
 

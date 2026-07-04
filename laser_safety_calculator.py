@@ -11,7 +11,6 @@ initial_selected_f = 1.0         # Initial selected focal length in m
 initial_wavelength_nm = 1550.0   # Wavelength (nm)
 initial_M_squared = 2.0          # Beam quality factor (M²)
 initial_w_in_mm = 2.5            # Input beam radius at the lens in mm
-constant_eye_radius_m = 1e-10    # Very small eye radius for worst-case scenario
 initial_laser_power = 10.0       # Laser power (W)
 initial_exposure_time = 0.25     # Exposure time (s)
 safety_energy_density = 10000.0  # Safety threshold (J/m²)
@@ -28,29 +27,40 @@ def calculate_beam_waist(f, w_in, wavelength, M_squared):
 def beam_radius_at_x(w0, zR, x):
     return w0 * np.sqrt(1 + (x / zR)**2)
 
-def power_enclosed_in_eye(wx, eye_radius):
-    return 1.0 - np.exp(-2.0 * (eye_radius**2) / (wx**2))
+def peak_fluence_at_x(x, f, w_in, wavelength, M_squared, laser_power, exposure_time):
+    """Peak on-axis radiant exposure (J/m^2) a distance x beyond the beam waist.
 
-def energy_density_at_x(x, f, w_in, wavelength, M_squared, eye_radius, laser_power, exposure_time):
+    For a Gaussian beam the on-axis irradiance is 2P/(pi w**2); multiplying by the
+    dwell time gives the worst-case fluence a point on the beam axis receives.
+    """
     w0 = calculate_beam_waist(f, w_in, wavelength, M_squared)
     zR = calculate_rayleigh_range(f, w_in, wavelength, M_squared)
     wx = beam_radius_at_x(w0, zR, x)
-    frac = power_enclosed_in_eye(wx, eye_radius)
-    power_into_eye = laser_power * frac
-    eye_area = np.pi * (eye_radius**2)
-    return (power_into_eye * exposure_time) / eye_area
+    return (2.0 * laser_power * exposure_time) / (np.pi * wx**2)
 
-def find_safe_distance(f, w_in, wavelength, M_squared, eye_radius, laser_power, exposure_time, safety_energy_density):
+def find_safe_distance(f, w_in, wavelength, M_squared, laser_power, exposure_time, safety_energy_density):
+    """Distance x beyond the waist where peak on-axis fluence drops below the MPE.
+
+    Solved analytically. The previous version approximated the on-axis peak with a
+    1e-10 m "eye" aperture and stepped x by 1 cm starting at x = zR. That had two
+    bugs: the tiny-aperture term 1 - exp(-2 r**2 / w**2) loses all precision to
+    floating-point cancellation for a large beam (it underflows to 0, reporting a
+    fluence of 0 -- falsely safe), and starting the search at x = zR misses
+    crossings that occur nearer the waist. At the default settings this reported a
+    safe distance of ~4.38 m instead of the correct ~5.04 m -- i.e. it
+    UNDER-reported the hazard zone. Both bugs are removed here: with
+        F(x) = 2 P t / (pi w(x)**2),   w(x)**2 = w0**2 (1 + (x/zR)**2),
+    setting F(x) = MPE gives
+        x = zR * sqrt(F0 / MPE - 1),   F0 = 2 P t / (pi w0**2)
+    (or 0 when the beam is already eye-safe at the waist).
+    """
     w0 = calculate_beam_waist(f, w_in, wavelength, M_squared)
     zR = calculate_rayleigh_range(f, w_in, wavelength, M_squared)
-    x = zR
-    max_search = 100.0
-    while x < max_search:
-        ed = energy_density_at_x(x, f, w_in, wavelength, M_squared, eye_radius, laser_power, exposure_time)
-        if ed < safety_energy_density:
-            return x
-        x += 0.01
-    return np.nan
+    f0 = (2.0 * laser_power * exposure_time) / (np.pi * w0**2)
+    ratio = f0 / safety_energy_density
+    if ratio <= 1.0:
+        return 0.0
+    return zR * np.sqrt(ratio - 1.0)
 
 # ---------------------------------------------------
 # Main Interactive Plotting Function
@@ -69,8 +79,8 @@ def main():
     ])
     safe_x_vals = np.array([
         find_safe_distance(f, w_in_m, wavelength_m, initial_M_squared,
-                           constant_eye_radius_m, initial_laser_power,
-                           initial_exposure_time, safety_energy_density)
+                           initial_laser_power, initial_exposure_time,
+                           safety_energy_density)
         for f in focal_lengths
     ])
     nohd_vals = focal_lengths + safe_x_vals
@@ -136,7 +146,7 @@ def main():
             for f in focal_lengths_new
         ])
         safe_new = np.array([
-            find_safe_distance(f, w_in_val, wavelength_val, M_val, constant_eye_radius_m,
+            find_safe_distance(f, w_in_val, wavelength_val, M_val,
                                power_val, exposure_val, safety_energy_density)
             for f in focal_lengths_new
         ])
@@ -154,7 +164,7 @@ def main():
         # Compute for the selected focal length.
         rayleigh_sel = calculate_rayleigh_range(selected_val, w_in_val, wavelength_val, M_val)
         safe_sel = find_safe_distance(selected_val, w_in_val, wavelength_val, M_val,
-                                      constant_eye_radius_m, power_val, exposure_val, safety_energy_density)
+                                      power_val, exposure_val, safety_energy_density)
         nohd_sel = selected_val + safe_sel
 
         # Update text.
